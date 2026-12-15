@@ -1,0 +1,22 @@
+[project]
+name = "trading"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "pandas-market-calendars>=5.1",
+    "tigeropen>=3.9.5",
+]
+
+[project.scripts]
+trading = "trading:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pip>=26.3.1",
+]

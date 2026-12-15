@@ -1,0 +1,5 @@
+# Tiger OpenAPI signature authentication
+tiger_id=
+account=
+# The private key's single-line Base64 body, not a file path or PEM headers.
+private_key_pk8=
