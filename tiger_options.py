@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from tigeropen.cli.client_factory import build_config
 from tigeropen.common.consts import ComboType, Market, SecurityType
 from tigeropen.common.util.order_utils import combo_order, contract_leg, market_order
+from tigeropen.quote.quote_client import QuoteClient
 from tigeropen.trade.trade_client import TradeClient
 
 
@@ -144,7 +145,7 @@ def vertical_keys(positions, long_id, short_id, quantity, day):
 	return long_key, short_key
 
 
-def submit_vertical(client, account, args, keys, deadline):
+def check_working_orders(client, account, keys):
 	working = client.get_open_orders(account=account)
 	if working is None:
 		raise RuntimeError("Tiger did not return the working-order list.")
@@ -152,24 +153,153 @@ def submit_vertical(client, account, args, keys, deadline):
 		contract = order.contract
 		legs = order.contract_legs
 		if not legs and (contract is None or order.combo_type or contract.sec_type == "MLEG"):
-			raise RuntimeError("A working order could not be identified. No spread order sent.")
+			raise RuntimeError("A working order could not be identified.")
 		for leg in legs or [contract]:
 			if leg.sec_type is None or (leg.sec_type == "OPT" and option_key(leg) in keys):
-				raise RuntimeError("A working order overlaps this spread or could not be identified.")
+				raise RuntimeError("A working order overlaps a planned close or could not be identified.")
 
+
+def submit_vertical(client, account, args, keys, deadline):
+	check_working_orders(client, account, keys)
 	positions = option_positions(client, account)
 	if vertical_keys(positions, args.long, args.short, args.quantity, deadline.date()) != keys:
 		raise RuntimeError("Spread contracts changed after confirmation.")
+	price = args.max_debit if args.max_debit is not None else -args.min_credit
+	return place_once(client, vertical_order(account, keys, args.quantity, price), deadline)
+
+
+def vertical_order(account, keys, quantity, price):
 	legs = [
 		contract_leg(symbol, "OPT", expiry, str(strike), right, action, ratio=1)
 		for (symbol, expiry, right, strike), action in zip(reversed(keys), ("BUY", "SELL"))
 	]
-	price = args.max_debit if args.max_debit is not None else -args.min_credit
-	order = combo_order(account, legs, ComboType.VERTICAL.value, "BUY", args.quantity,
+	order = combo_order(account, legs, ComboType.VERTICAL.value, "BUY", quantity,
 						order_type="LMT", limit_price=price)
 	order.time_in_force = "DAY"
 	order.outside_rth = False
-	return place_once(client, order, deadline)
+	return order
+
+
+def close_all_plan(account, positions, args, day):
+	by_id = {}
+	snapshot = {}
+	by_symbol = {}
+	for position in positions:
+		identifier = position.contract.identifier
+		key = option_key(position.contract)
+		quantity = int(position.quantity)
+		if not identifier or identifier in by_id or quantity != position.quantity:
+			raise ValueError("Close-all requires unique, identified whole-contract positions.")
+		if datetime.strptime(key[1], "%Y%m%d").date() < day:
+			raise ValueError(f"{identifier!r} expires before the selected trading date.")
+		by_id[identifier] = position
+		snapshot[identifier] = (key, quantity)
+		by_symbol.setdefault(key[0], []).append(identifier)
+
+	plan = []
+	paired = set()
+	for specs, sign in ((args.credit_spread, -1), (args.debit_spread, 1)):
+		for long_id, short_id, premium in specs:
+			if long_id in paired or short_id in paired:
+				raise ValueError("Each spread leg can be specified only once in close-all.")
+			long = position_by_identifier(positions, long_id)
+			short = position_by_identifier(positions, short_id)
+			quantity = int(long.quantity)
+			if quantity <= 0 or short.quantity != -quantity:
+				raise ValueError("Close-all spread legs must have equal, opposite quantities.")
+			keys = vertical_keys(positions, long_id, short_id, quantity, day)
+			try:
+				price = positive_price(premium) * sign
+			except (ValueError, argparse.ArgumentTypeError) as exc:
+				raise ValueError("Use a finite positive spread premium.") from exc
+			limit = f"min credit {abs(price):g}" if price < 0 else f"max debit {price:g}"
+			plan.append((vertical_order(account, keys, quantity, price),
+						 f"{quantity} vertical spread(s), {limit}: BUY {short_id} / SELL {long_id}"))
+			paired.update((long_id, short_id))
+
+	for identifiers in by_symbol.values():
+		if len(identifiers) != 2 or paired.intersection(identifiers):
+			continue
+		long_id, short_id = sorted(identifiers, key=lambda identifier: -snapshot[identifier][1])
+		long_key, quantity = snapshot[long_id]
+		short_key, short_quantity = snapshot[short_id]
+		if quantity <= 0 or short_quantity != -quantity or long_key[:3] != short_key[:3]:
+			continue
+		keys = vertical_keys(positions, long_id, short_id, quantity, day)
+		plan.append((vertical_order(account, keys, quantity, None),
+					 f"{quantity} detected vertical spread(s), quote-based limit at trigger: "
+					 f"BUY {short_id} / SELL {long_id}"))
+		paired.update((long_id, short_id))
+
+	for identifier, position in by_id.items():
+		if identifier in paired:
+			continue
+		key, quantity = snapshot[identifier]
+		if any((snapshot[other][1] > 0) != (quantity > 0) for other in by_symbol[key[0]]):
+			raise ValueError(f"Unpaired leg {identifier!r} on a symbol with both long and short options. "
+						 "Specify its vertical or close the strategy separately.")
+		action = "BUY" if quantity < 0 else "SELL"
+		if quantity > 0 and sell_quantity(position) != quantity:
+			raise ValueError(f"Not all contracts for {identifier!r} are sellable.")
+		order = market_order(account, position.contract, action, abs(quantity), time_in_force="DAY")
+		plan.append((order, f"{action} {abs(quantity)} x {identifier} at market"))
+	return snapshot, plan
+
+
+def uses_quote_limit(order):
+	return order.combo_type == ComboType.VERTICAL.value and order.limit_price is None
+
+
+def price_detected_spreads(plan, snapshot, quote_client):
+	detected = [order for order, _ in plan if uses_quote_limit(order)]
+	if not detected:
+		return
+	if quote_client is None:
+		raise RuntimeError("Tiger option quotes are required for detected spreads.")
+	identifiers = {key: identifier for identifier, (key, _) in snapshot.items()}
+	pairs = [tuple(identifiers[option_key(leg)] for leg in order.contract_legs) for order in detected]
+	quotes = quote_client.get_option_briefs(list(dict.fromkeys(leg for pair in pairs for leg in pair)),
+										   market=Market.US)
+	if quotes is None or not {"identifier", "bid_price", "ask_price", "mid_timestamp"} <= set(quotes.columns):
+		raise RuntimeError("Tiger did not return usable option quotes.")
+	quotes = quotes.assign(identifier=quotes["identifier"].str.replace(r"\s+", "", regex=True))
+	now = now_et().timestamp()
+	for order, pair in zip(detected, pairs):
+		books = []
+		for identifier in pair:
+			rows = quotes[quotes["identifier"] == "".join(identifier.split())]
+			if len(rows) != 1:
+				raise RuntimeError(f"Expected one quote for {identifier!r}.")
+			row = rows.iloc[0]
+			try:
+				bid, ask = (Decimal(str(row[field])) for field in ("bid_price", "ask_price"))
+				age = now - float(row["mid_timestamp"]) / 1000
+			except (ValueError, TypeError, InvalidOperation) as exc:
+				raise RuntimeError(f"Invalid option quote for {identifier!r}.") from exc
+			if not (-2 <= age <= 30 and bid.is_finite() and ask.is_finite() and 0 < bid <= ask):
+				raise RuntimeError(f"Stale or unusable option quote for {identifier!r}.")
+			books.append((bid, ask))
+		price = books[0][1] - books[1][0]
+		buy_leg, sell_leg = order.contract_legs
+		buy_strike, sell_strike = Decimal(buy_leg.strike), Decimal(sell_leg.strike)
+		width = abs(buy_strike - sell_strike)
+		debit = buy_strike < sell_strike if buy_leg.put_call == "CALL" else buy_strike > sell_strike
+		if not ((0 < price <= width) if debit else (-width <= price < 0)):
+			raise RuntimeError("Quote-based net limit is outside the expected range for a detected vertical.")
+		order.limit_price = float(price)
+
+
+def submit_all(client, account, args, snapshot, deadline, quote_client=None):
+	check_working_orders(client, account, {key for key, _ in snapshot.values()})
+	positions = option_positions(client, account)
+	current, plan = close_all_plan(account, positions, args, deadline.date())
+	if current != snapshot:
+		raise RuntimeError("Option positions changed after confirmation. No orders were sent.")
+	price_detected_spreads(plan, snapshot, quote_client)
+	for order, description in plan:
+		order_id = place_once(client, order, deadline)
+		limit = f"; signed net limit {order.limit_price:g}" if order.limit_price is not None else ""
+		print(f"Submitted {description}{limit}; Tiger order ID: {order_id}. Check Tiger for fill status.", flush=True)
 
 
 def positive_int(value):
@@ -221,7 +351,12 @@ def main():
 	pricing = spread.add_mutually_exclusive_group(required=True)
 	pricing.add_argument("--max-debit", type=positive_price, help="maximum net premium to pay")
 	pricing.add_argument("--min-credit", type=positive_price, help="minimum net premium to receive")
-	for command in (close, spread):
+	close_all = commands.add_parser("close-all", help="preview or arm closes for all active US option positions")
+	close_all.add_argument("--credit-spread", nargs=3, action="append", default=[],
+						   metavar=("LONG_ID", "SHORT_ID", "MIN_CREDIT"), help="vertical with a minimum net credit")
+	close_all.add_argument("--debit-spread", nargs=3, action="append", default=[],
+						   metavar=("LONG_ID", "SHORT_ID", "MAX_DEBIT"), help="vertical with a maximum net debit")
+	for command in (close, spread, close_all):
 		command.add_argument("--date", type=parse_session_date, help="trading date, YYYY-MM-DD ET (default: today)")
 		command.add_argument("--minutes-before-close", type=positive_int, default=1)
 		command.add_argument("--close-time", type=parse_close, help="override session close, HH:MM ET")
@@ -252,7 +387,15 @@ def main():
 		planned = []
 		keys = None
 		confirmation = "SELL"
-		if args.command == "close-spread":
+		if args.command == "close-all":
+			snapshot, all_orders = close_all_plan(config.account, positions, args, day)
+			if not all_orders:
+				print("No active US option positions.")
+				return 0
+			for _, description in all_orders:
+				print(f"{description} (DAY)")
+			confirmation = "CLOSE ALL"
+		elif args.command == "close-spread":
 			keys = vertical_keys(positions, args.long, args.short, args.quantity, trigger.date())
 			limit = (f"max debit {args.max_debit}" if args.max_debit is not None
 					 else f"min credit {args.min_credit}")
@@ -278,6 +421,9 @@ def main():
 		if input(f"Type {confirmation} to arm the planned order(s): ") != confirmation:
 			print("Not armed.")
 			return 1
+		quote_client = None
+		if args.command == "close-all" and any(uses_quote_limit(order) for order, _ in all_orders):
+			quote_client = QuoteClient(config)
 		if now_et() >= trigger:
 			raise ValueError("The trigger passed before confirmation. No orders submitted.")
 		print("Armed. Keep this process running and your computer awake. Ctrl+C cancels the wait.",
@@ -288,6 +434,9 @@ def main():
 		deadline = min(closes, trigger + timedelta(seconds=15))
 		if now_et() >= deadline:
 			raise RuntimeError("Submission window expired. No orders were sent.")
+		if args.command == "close-all":
+			submit_all(client, config.account, args, snapshot, deadline, quote_client)
+			return 0
 		if keys is not None:
 			order_id = submit_vertical(client, config.account, args, keys, deadline)
 			print(f"Submitted vertical close; Tiger order ID: {order_id}. Check Tiger for fill status.",

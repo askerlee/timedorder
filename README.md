@@ -68,3 +68,31 @@ with other positions. Do not use the single-leg `close` to close a spread.
 
 At the trigger, changed or insufficient positions and overlapping working
 orders block submission. The script never falls back to separate leg orders.
+
+## Close all US options
+
+`close-all` previews the full set of open US option positions. It sells
+standalone longs and buys back standalone shorts at market. If a symbol has
+exactly two option positions forming a standard 1:1 vertical, the script pairs
+them automatically and submits one combo. Preview shows the detected legs;
+at the trigger, it sets the net limit from the short leg's ask minus the long
+leg's bid. This requires usable Tiger option quotes with a midpoint timestamp
+no older than 30 seconds; missing or unusable quotes block the batch.
+
+For a fixed limit or to resolve ambiguous pairs, use
+`--credit-spread LONG_ID SHORT_ID MIN_CREDIT` or
+`--debit-spread LONG_ID SHORT_ID MAX_DEBIT`. Repeat these flags for multiple
+spreads. Each pair must cover the full quantity of both legs. Unpaired mixed
+positions or unsupported strategies block the batch rather than trade legs
+separately. Review the detected legs before arming.
+
+```powershell
+uv run python tiger_options.py --config tiger_openapi_config.properties close-all
+uv run python tiger_options.py --config tiger_openapi_config.properties close-all --date 2026-12-18
+```
+
+Add `--live` and type `CLOSE ALL` to arm. The same timing options apply; the
+entire batch uses one session close. At the trigger, changed positions and
+overlapping working orders block submission. Orders are sent sequentially,
+so an error or the end of the submission window can leave only part of the
+batch submitted. Check Tiger for fills and remaining positions before retrying.
